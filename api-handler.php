@@ -193,12 +193,12 @@ function tsStatus()
     }
     // A route that covers this FPP's own network can be shared after it
     // connected, when the check at connect time has already passed. Whether
-    // Tailscale accepts routes right now: the check at boot turns that off on
-    // a conflict, while the plugin's setting stays on.
+    // Tailscale accepts routes right now: the checks turn that off on a
+    // conflict, or when they can't be done, while the plugin's setting stays on.
     $cfg = tsReadConfig();
     $conflicts = $cfg['accept_routes'] ? tsRouteConflicts($json) : array();
     $routesAccepted = null;
-    if ($conflicts) {
+    if ($cfg['accept_routes']) {
         $prefs = tsPrefs();
         $routesAccepted = is_array($prefs) ? !empty($prefs['RouteAll']) : null;
     }
@@ -210,7 +210,7 @@ function tsStatus()
         'tailnet' => isset($json['CurrentTailnet']['Name']) ? (string)$json['CurrentTailnet']['Name'] : '',
         'account' => $account,
         'route_conflicts' => $conflicts,
-        // true/false, or null if unknown (then the page assumes they are).
+        // true/false, or null if the setting is off or Tailscale's can't be read.
         'routes_accepted' => $routesAccepted,
     );
 }
@@ -265,6 +265,7 @@ $routes = array(
     'reauth' => 'POST',
     'saveConfig' => 'POST',
     'autoUpdate' => 'POST',
+    'applyRoutes' => 'POST',
 );
 $action = isset($_GET['action']) ? $_GET['action'] : '';
 $method = isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : 'GET';
@@ -321,6 +322,16 @@ switch ($action) {
         ));
         break;
 
+    // Check the subnet routes again, and accept them if that's safe.
+    case 'applyRoutes':
+        $result = tsCtl('apply-routes');
+        tsRespond($result['ok'] ? 200 : 500, array(
+            'success' => $result['ok'],
+            'message' => $result['output'],
+            'status' => tsStatus(),
+        ));
+        break;
+
     case 'saveConfig':
         $input = json_decode(file_get_contents('php://input'), true);
         if (!is_array($input)) {
@@ -361,8 +372,10 @@ switch ($action) {
                 if ($conflicts) {
                     tsRespond(409, array(
                         'success' => false,
-                        'message' => 'Not turned on: ' . implode('; ', $conflicts)
-                            . '. Accepting that route would cut this FPP off from your local network.',
+                        'message' => 'Not turned on, to protect your show: ' . implode('; ', $conflicts)
+                            . '. Traffic for your controllers and other local devices would go through Tailscale instead.'
+                            . ' You can still open this FPP remotely without this setting. To reach devices on your other'
+                            . ' networks, stop sharing those addresses from the other device first.',
                     ));
                 }
             }

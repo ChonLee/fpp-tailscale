@@ -35,12 +35,12 @@ remove_added_packages() {
         return 0
     fi
     log "Removing what was installed with Tailscale: ${list[*]}"
-    $SUDO apt-get purge -y "${list[@]}" >> "$LOG_FILE" 2>&1 && rm -f "$APT_ADDED"
+    $SUDO apt-get "${APT_WAIT[@]}" purge -y "${list[@]}" >> "$LOG_FILE" 2>&1 && rm -f "$APT_ADDED"
 }
 
 log "=== Uninstalling Tailscale plugin ==="
 
-kill_pending_up
+stop_background_work
 
 # The Tailscale that was here before the plugin is gone (an FPP OS upgrade
 # replaces the system): there's nothing of it to put back.
@@ -89,9 +89,9 @@ else
 
     if command -v apt-get >/dev/null 2>&1; then
         log "Removing the Tailscale package and its apt source..."
-        $SUDO apt-get purge -y tailscale >> "$LOG_FILE" 2>&1
+        $SUDO apt-get "${APT_WAIT[@]}" purge -y tailscale >> "$LOG_FILE" 2>&1
         if dpkg -s tailscale-archive-keyring >/dev/null 2>&1; then
-            $SUDO apt-get purge -y tailscale-archive-keyring >> "$LOG_FILE" 2>&1
+            $SUDO apt-get "${APT_WAIT[@]}" purge -y tailscale-archive-keyring >> "$LOG_FILE" 2>&1
         fi
         $SUDO rm -f "$APT_LIST" "$APT_KEYRING" "$LEGACY_APT_KEYRING"
         # The pin marks Tailscale as the plugin's (ts_installed_by_plugin), so

@@ -31,6 +31,17 @@ LOG_DIR="$LOGDIR"
 # FPP's naming for plugin logs: plugin-<repoName>.log
 LOG_FILE="$LOG_DIR/plugin-fpp-tailscale.log"
 UP_PIDFILE="/run/fpp-tailscale-up.pid"
+# The regular subnet-route check (ts-ctl.sh _watch-routes)
+WATCH_PIDFILE="/run/fpp-tailscale-routes.pid"
+# Held while installing Tailscale, so only one install runs at a time.
+INSTALL_LOCK="/run/fpp-tailscale-install.lock"
+# There while uninstalling (and until the next install or boot): background
+# work stops instead of installing or starting Tailscale again.
+STOP_FILE="/run/fpp-tailscale-stop"
+# The boot hook's install runs in this transient systemd unit.
+INSTALL_UNIT="fpp-tailscale-install"
+# Wait for another package install to finish, as FPP does.
+APT_WAIT=(-o DPkg::Lock::Timeout=300)
 
 # Tailscale's apt source. The list keeps the name Tailscale's own updater
 # (`tailscale update`, automatic updates) reads and edits.
@@ -170,13 +181,22 @@ run_apt() {
             s=$((s + 15))
             echo "    ...still working (${s}s)"
         done
-    ) &
+    ) 8>&- &
     hb=$!
     "$@" 2>&1 | tee -a "$LOG_FILE"
     rc=${PIPESTATUS[0]}
     kill "$hb" 2>/dev/null
     wait "$hb" 2>/dev/null
     return "$rc"
+}
+
+# DPkg::Lock::Timeout doesn't cover `apt-get update`, which fails at once if
+# another one is running. Wait for that here, up to 5 minutes.
+wait_apt_lists() {
+    for _ in $(seq 1 60); do
+        lslocks -n -o PATH 2>/dev/null | grep -qx '/var/lib/apt/lists/lock' || return 0
+        sleep 5
+    done
 }
 
 # Add Tailscale's apt source, as FPP's plugin guidelines (§14.14) require: the
@@ -215,7 +235,7 @@ EOF
     # tailscale.com/install.sh also installed this package for its own copy of
     # the key. Ours replaces it.
     if dpkg -s tailscale-archive-keyring >/dev/null 2>&1; then
-        $SUDO apt-get purge -y tailscale-archive-keyring >> "$LOG_FILE" 2>&1
+        $SUDO apt-get "${APT_WAIT[@]}" purge -y tailscale-archive-keyring >> "$LOG_FILE" 2>&1
     fi
     $SUDO rm -f "$LEGACY_APT_KEYRING"
 }
@@ -238,9 +258,37 @@ migrate_apt_source() {
 # which installs it first; older FPP has apt pull it in here. The package's
 # own install script starts tailscaled; a runtime mask stops that, since only
 # Connect (or auto-connect) may start it (§4.4). The mask goes away on unmask
-# or reboot.
+# or reboot. Returns 2 if trying again can't help (no packages for this OS, or
+# the plugin is being uninstalled).
 ensure_installed() {
     ts_installed && return 0
+    (
+        flock -w 900 8 || { log "ERROR: another install of Tailscale is still running"; exit 1; }
+        # The one that was running may have installed it.
+        ts_installed && exit 0
+        stopping && exit 2
+        install_tailscale
+    ) 8> "$INSTALL_LOCK"
+}
+
+# stopping - true while the plugin is being uninstalled.
+stopping() {
+    [ -e "$STOP_FILE" ]
+}
+
+# nap SECONDS - sleep, but fail as soon as the plugin is being uninstalled.
+nap() {
+    local left=$1
+    while [ "$left" -gt 0 ]; do
+        stopping && return 1
+        sleep $((left < 5 ? left : 5))
+        left=$((left - 5))
+    done
+    ! stopping
+}
+
+# The install itself: call ensure_installed, which takes the lock.
+install_tailscale() {
     log "Tailscale not found, installing it from pkgs.tailscale.com..."
     if [ -f "$PREINSTALLED_MARKER" ]; then
         # The Tailscale that was here before the plugin is gone (an FPP OS
@@ -248,8 +296,11 @@ ensure_installed() {
         log "The Tailscale installed before this plugin is gone, so the plugin now manages and uninstalls it."
         rm -f "$PREINSTALLED_MARKER"
     fi
-    setup_apt_source || return 1
+    setup_apt_source || return 2
     local masked="" rc before
+    # So a failed download ends soon, whatever the image's own apt settings:
+    # the boot hook tries again (ensure_installed_retry).
+    local -a net=("${APT_WAIT[@]}" -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
     before=$(installed_packages)
     if [ -d /run/systemd/system ] && $SUDO systemctl mask --runtime tailscaled >/dev/null 2>&1; then
         masked=1
@@ -260,15 +311,17 @@ ensure_installed() {
     # the Debian packages Tailscale needs (iptables and its libraries), so
     # refresh all and retry.
     log "Updating Tailscale's package list..."
-    run_apt $SUDO apt-get update -o Dir::Etc::SourceList=sources.list.d/tailscale.list \
+    wait_apt_lists
+    run_apt $SUDO apt-get update "${net[@]}" -o Dir::Etc::SourceList=sources.list.d/tailscale.list \
         -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0
     log "Downloading and installing Tailscale..."
-    run_apt $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y tailscale
+    run_apt $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "${net[@]}" tailscale
     rc=$?
     if [ "$rc" -ne 0 ]; then
         log "Refreshing all package lists and trying again (this can take a few minutes)..."
-        run_apt $SUDO apt-get update \
-            && run_apt $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y tailscale
+        wait_apt_lists
+        run_apt $SUDO apt-get update "${net[@]}" \
+            && run_apt $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "${net[@]}" tailscale
         rc=$?
     fi
     [ -n "$masked" ] && $SUDO systemctl unmask --runtime tailscaled >/dev/null 2>&1
@@ -283,6 +336,86 @@ ensure_installed() {
     id fpp >/dev/null 2>&1 && chown fpp:fpp "$DATA_DIR" "$APT_ADDED"
     disable_log_upload >/dev/null
     log "Tailscale installed: $(tailscale version 2>/dev/null | head -n1)"
+}
+
+# clock_behind - true if the clock is certainly wrong: earlier than files that
+# already exist. A Pi has no battery-backed clock, so it can start with an old
+# date until NTP sets it. The log isn't one of these files, because the boot
+# hook has just written to it.
+clock_behind() {
+    local f t now
+    now=$(date +%s)
+    for f in "$CONFIG_FILE" "$KEPT_STATE" "$PLUGIN_DIR/scripts/common.sh" /etc/os-release; do
+        t=$(stat -L -c %Y "$f" 2>/dev/null) || continue
+        [ "$t" -gt "$now" ] && return 0
+    done
+    return 1
+}
+
+# ensure_installed_retry - ensure_installed for the boot hook: after an FPP OS
+# upgrade, this may be the only way back in, so one failed download mustn't be
+# the end of it. First waits up to 2 minutes for a clock that's behind (apt and
+# TLS refuse a wrong date), then tries for about 20 minutes.
+ensure_installed_retry() {
+    local delay
+    ts_installed && return 0
+    if clock_behind; then
+        log "Waiting for the clock to be set ($(date '+%Y-%m-%d') is in the past)..."
+        for _ in $(seq 1 24); do
+            clock_behind || break
+            nap 5 || return 1
+        done
+    fi
+    for delay in 15 30 60 120 300 600 0; do
+        ensure_installed
+        case $? in
+            0) return 0 ;;
+            2) return 1 ;;
+        esac
+        [ "$delay" -gt 0 ] || break
+        log "Trying again in $delay seconds..."
+        nap "$delay" || return 1
+    done
+    log "ERROR: giving up on installing Tailscale until FPP next starts, or the plugin is reinstalled"
+    return 1
+}
+
+# ensure_installed_at_boot - the same, outside fppd's own systemd service.
+# systemd kills everything in that service when fppd restarts, and killing
+# apt or dpkg partway leaves dpkg broken for FPP and every other plugin. If
+# fppd restarts meanwhile, the next boot hook waits for the same unit here.
+ensure_installed_at_boot() {
+    ts_installed && return 0
+    if [ ! -d /run/systemd/system ]; then
+        ensure_installed_retry
+        return
+    fi
+    if ! systemctl is-active --quiet "$INSTALL_UNIT"; then
+        # Its output is in the plugin's log already, so none goes to the journal.
+        systemd-run --quiet --wait --collect --unit="$INSTALL_UNIT" \
+            --description="Install Tailscale (fpp-tailscale plugin)" \
+            --setenv=FPPDIR="$FPPDIR" \
+            --property=StandardOutput=null --property=StandardError=null \
+            /bin/bash "$PLUGIN_DIR/scripts/ts-ctl.sh" _install
+    fi
+    # Started by an earlier boot hook, before fppd restarted.
+    while systemctl is-active --quiet "$INSTALL_UNIT"; do
+        nap 5 || return 1
+    done
+    ts_installed
+}
+
+# stop_background_work - for uninstalling. Lets a package install that's
+# running finish, since killing it would break dpkg, but nothing after it.
+stop_background_work() {
+    touch "$STOP_FILE"
+    (
+        flock -n 8 && exit 0
+        log "Waiting for an install of Tailscale to finish..."
+        flock -w 900 8 || log "WARNING: it's still running"
+    ) 8> "$INSTALL_LOCK"
+    kill_pending_up
+    stop_route_watch
 }
 
 # Names of the installed packages, sorted.
@@ -329,6 +462,17 @@ wait_network() {
         ip route show default 2>/dev/null | grep -q . && break
         sleep 1
     done
+}
+
+# wait_running SECONDS [INTERVAL] - wait for Tailscale to be connected,
+# checking every INTERVAL seconds.
+wait_running() {
+    local end=$((SECONDS + $1))
+    while [ "$SECONDS" -lt "$end" ]; do
+        [ "$(ts_backend_state)" = Running ] && return 0
+        nap "${2:-15}" || return 1
+    done
+    return 1
 }
 
 # wait_ready SECONDS
@@ -411,16 +555,26 @@ ensure_tailscaled() {
 
 # Stop a background `tailscale up` still waiting on a login, if any.
 kill_pending_up() {
-    [ -f "$UP_PIDFILE" ] || return 0
+    kill_background "$UP_PIDFILE" _up-worker
+}
+
+# stop_route_watch - stop the regular subnet-route check, if it's running
+stop_route_watch() {
+    kill_background "$WATCH_PIDFILE" _watch-routes
+}
+
+# kill_background PIDFILE COMMAND - stop a background `ts-ctl.sh COMMAND`
+kill_background() {
+    [ -f "$1" ] || return 0
     local pid
-    pid=$(cat "$UP_PIDFILE" 2>/dev/null)
-    # Only kill it if the PID still belongs to our worker (PIDs get reused). It
-    # was started with setsid, so killing its process group also stops the
-    # `tailscale up` it's waiting on.
-    if [ -n "$pid" ] && ps -p "$pid" -o args= 2>/dev/null | grep -q 'ts-ctl.sh _up-worker'; then
+    pid=$(cat "$1" 2>/dev/null)
+    # Only kill it if the PID is still ours (PIDs get reused). It was started
+    # with setsid, so killing its process group also stops what it's waiting
+    # on, such as `tailscale up`.
+    if [ -n "$pid" ] && ps -p "$pid" -o args= 2>/dev/null | grep -q "ts-ctl.sh $2"; then
         $SUDO kill -- -"$pid" 2>/dev/null
     fi
-    $SUDO rm -f "$UP_PIDFILE"
+    $SUDO rm -f "$1"
 }
 
 # Tailscale's sign-in (its machine key) is in tailscaled's state, under /var.
@@ -451,6 +605,19 @@ keep_ts_state() {
         rm -f "$KEPT_STATE.tmp" "$KEPT_STATE.id.tmp"
         return 1
     fi
+}
+
+# plugin_manages_ts - false for a Tailscale from before the plugin that hasn't
+# been connected through it: the plugin leaves that one alone.
+plugin_manages_ts() {
+    ts_installed && { [ ! -f "$PREINSTALLED_MARKER" ] || preinstalled_get connected >/dev/null; }
+}
+
+# keep_ts_state_if_signed_in - refresh the copy outside of Connect. Only while
+# signed in: a signed-out state must not replace a good copy.
+keep_ts_state_if_signed_in() {
+    plugin_manages_ts && ts_logged_in || return 0
+    keep_ts_state || log "WARNING: couldn't keep a copy of Tailscale's sign-in"
 }
 
 # kept_state_ours - true if there's a copy, and it's this player's.

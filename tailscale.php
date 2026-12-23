@@ -42,6 +42,7 @@
         background-color: var(--bs-danger-bg-subtle);
         border-color: var(--bs-danger-border-subtle);
     }
+    #tailscalePlugin ul.ts-note { margin: 0.35rem 0 0; padding-left: 1.25rem; }
     #tailscalePlugin #ts-info { max-width: 40rem; margin-bottom: 0.75rem; }
     #tailscalePlugin #ts-info th,
     #tailscalePlugin #ts-info td { padding: 0.25rem 0.5rem; }
@@ -91,6 +92,7 @@
             <button type="button" id="ts-connect" class="buttons btn-success" style="display: none">Connect</button>
             <button type="button" id="ts-disconnect" class="buttons btn-outline-danger" style="display: none">Disconnect</button>
             <button type="button" id="ts-reauth" class="buttons" style="display: none">Force re-authenticate</button>
+            <button type="button" id="ts-apply-routes" class="buttons" style="display: none">Check subnet routes again</button>
             <button type="button" id="ts-refresh" class="buttons">Refresh</button>
         </div>
         <div id="ts-message" class="ts-note"></div>
@@ -149,6 +151,8 @@
     var POST_HEADERS = { 'X-Requested-With': 'XMLHttpRequest' };
     var pollTimer = null;
     var lastState = null;
+    // Subnet routes are being checked right after connecting, or are off.
+    var routesOff = false;
     var busy = false;
 
     function errorText(xhr) {
@@ -164,7 +168,7 @@
             return;
         }
         var view = VIEWS[lastState];
-        pollTimer = setTimeout(poll, view && view.fast ? FAST_POLL_MS : SLOW_POLL_MS);
+        pollTimer = setTimeout(poll, (view && view.fast) || routesOff ? FAST_POLL_MS : SLOW_POLL_MS);
     }
 
     function render(status) {
@@ -196,14 +200,41 @@
         $('#ts-access-note').toggle(connected);
 
         var conflicts = (connected && status.route_conflicts) || [];
-        var $warning = $('#ts-route-warning').toggle(conflicts.length > 0).empty();
-        if (conflicts.length && status.routes_accepted === false) {
-            // The check at boot already turned them off in Tailscale.
-            $warning.append($('<strong>').text('Subnet routes were turned off'));
-            $warning.append($('<div class="ts-note">').text(conflicts.join('; ') + '. Accepting subnet routes would cut this FPP off from its local network, such as its controllers, so the plugin turned them off. Turn off Accept subnet routes below, or stop sharing that network from the other device and click Connect to check again.'));
+        // The setting is on, but Tailscale isn't accepting routes.
+        routesOff = connected && status.routes_accepted === false;
+        var $warning = $('#ts-route-warning').toggle(conflicts.length > 0 || routesOff).empty();
+        // Red only while local traffic is really going the wrong way.
+        $warning.toggleClass('ts-warn', routesOff).toggleClass('ts-error', !routesOff);
+        $('#ts-apply-routes').toggle(routesOff);
+        function warn(title, lines, steps) {
+            $warning.append($('<strong>').text(title));
+            $.each(lines, function (i, line) {
+                $warning.append($('<div class="ts-note">').text(line));
+            });
+            if (steps) {
+                var $list = $('<ul class="ts-note">').appendTo($warning);
+                $.each(steps, function (i, step) {
+                    $list.append($('<li>').append($('<strong>').text(step[0]), ' ', document.createTextNode(step[1])));
+                });
+            }
+        }
+        var shared = $.map(conflicts, function (c) { return c + '.'; });
+        if (conflicts.length && routesOff) {
+            // A check already turned them off in Tailscale.
+            warn('Subnet routes are off to protect your show', shared.concat(
+                'Accepting them would send traffic for your controllers and other local devices through Tailscale instead. You can still open this FPP remotely.'
+            ), [
+                ['Only need to reach this FPP?', 'Turn off Accept subnet routes below.'],
+                ['Need devices on your other networks?', 'Stop sharing those addresses from the other device, then click Check subnet routes again.']
+            ]);
         } else if (conflicts.length) {
-            $warning.append($('<strong>').text('Another device now shares this FPP\'s own network'));
-            $warning.append($('<div class="ts-note">').text(conflicts.join('; ') + '. While this FPP accepts subnet routes, it can\'t reach devices on its local network, such as its controllers. Turn off Accept subnet routes below.'));
+            warn('This FPP may not reach its controllers', shared.concat(
+                'While this FPP accepts subnet routes, traffic for your controllers and other local devices goes through Tailscale instead. The plugin checks every 30 seconds and turns them off by itself. If this message stays, turn off Accept subnet routes below.'
+            ));
+        } else if (routesOff) {
+            warn('Subnet routes are off for now', [
+                'The plugin leaves them off until it can check they\'re safe, for example while the internet is down. You can still open this FPP remotely, but it can\'t reach devices on your other networks. Click Check subnet routes again.'
+            ]);
         }
 
         $('#ts-auth').toggle(hasAuthUrl);
@@ -323,6 +354,9 @@
             runAction('reauth', 'Logging out and getting a new login link...',
                 'This logs the device out of Tailscale and creates a new login link.\n\n' +
                 'Use it if the device was removed or expired in the Tailscale admin console. Continue?');
+        });
+        $('#ts-apply-routes').on('click', function () {
+            runAction('applyRoutes', 'Checking subnet routes...');
         });
         $('#ts-refresh').on('click', poll);
         $('#ts-refresh-log').on('click', loadLog);

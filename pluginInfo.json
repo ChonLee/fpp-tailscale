@@ -14,7 +14,7 @@
     "sends": [
       {
         "to": "controlplane.tailscale.com",
-        "what": "this player's name, network addresses and encryption keys",
+        "what": "this player's name, network addresses, encryption keys, device model, and OS and software versions",
         "why": "to sign this player in to your Tailscale network",
         "alwaysOn": false
       },
@@ -71,6 +71,10 @@
       {
         "kind": "network",
         "what": "adds a tailscale0 interface, and uses networks your tailnet shares if you turn on subnet routes. Uninstalling deletes FPP's saved tailscale0 settings"
+      },
+      {
+        "kind": "network",
+        "what": "while connected, uses your tailnet's DNS settings. If your tailnet sets its own DNS servers, this player's lookups go to them"
       }
     ],
     "closedCode": false,

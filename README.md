@@ -53,6 +53,10 @@ Once you've clicked Connect, Tailscale's service (`tailscaled`) starts at every 
 
 Every device on your tailnet, and anyone you share this device with, can open FPP's full web interface without logging in, the same as someone on your show network. To limit that, use [Tailscale's access controls](https://tailscale.com/kb/1018/acls), or turn on a UI password in **FPP Settings → UI**.
 
+### DNS
+
+While connected, this FPP uses your tailnet's DNS settings (Tailscale's default). With MagicDNS, that's what makes names like `my-fpp.example.ts.net` work. If your tailnet sets its own DNS servers and overrides local DNS, all of this FPP's lookups go to those servers. To keep the FPP on its own DNS, run `sudo tailscale set --accept-dns=false`; the plugin leaves that setting alone.
+
 ### Auto-connect
 
 With **Auto-connect when FPP starts** checked, the plugin runs `tailscale up` every time FPP starts. This happens in the background, so it doesn't slow FPP's startup.
@@ -61,9 +65,17 @@ With it unchecked, the plugin doesn't force a connection. Tailscale itself still
 
 ### Subnet routes and device name
 
-These settings save as soon as you change them. If Tailscale is connected, the change applies right away. Leave the device name blank to use the system hostname.
+**Accept subnet routes** saves as soon as you change it; for the device name, click **Save name**. If Tailscale is connected, the change applies right away. Leave the device name blank to use the system hostname.
 
-The plugin won't accept subnet routes when another device shares this FPP's own network, because accepting them would cut the FPP off from its local network. It checks when you turn the setting on, each time the FPP connects, and each time FPP starts; if a route then covers the FPP's network, it turns subnet routes off and says so in the plugin log. A route that's shared or approved later, while the FPP stays connected, isn't caught: the FPP loses its local connection, including to its controllers, until you turn **Accept subnet routes** off. The plugin page shows a warning when that happens. The two-houses setup below doesn't need subnet routes, so leave the setting off there, especially if both houses use the same network (often 192.168.1.0/24).
+You don't need subnet routes to open this FPP remotely. They're only for reaching devices on your other networks from this FPP.
+
+The plugin won't accept them when another device shares addresses that this FPP's own network uses, because traffic for your controllers would then go through Tailscale. The plugin page names the device and the addresses. To fix it, stop sharing those addresses from that device, then click **Check subnet routes again**. If both places use the same addresses, such as 192.168.1.x, one of them has to change before the FPP can reach devices at the other.
+
+The plugin checks when you turn the setting on, each time the FPP connects, and each time FPP starts; if a route then covers the FPP's network, it turns subnet routes off and says so in the plugin log. It also turns them off if Tailscale hasn't connected within about 10 minutes, for example when the internet is still down after a power cut, because the routes can't be checked. Once Tailscale connects, the plugin checks them again by itself (it watches for a day). Whenever the setting is on but the routes are off, the plugin page says so and shows a **Check subnet routes again** button.
+
+While subnet routes are on, the plugin also checks every 30 seconds, because someone can start sharing a network at any time. If a new route covers this FPP's own network, the FPP can lose its local connection, including to its controllers, for up to about half a minute, until the plugin turns subnet routes off. They stay off until you click **Check subnet routes again**, or the next time the FPP connects and it's safe.
+
+MultiSync between two houses doesn't need subnet routes, so leave the setting off there, especially if both houses use the same network (often 192.168.1.0/24).
 
 The plugin only manages the device name and subnet routes. Anything else you set with the `tailscale` command (Tailscale SSH, an exit node, advertised routes, ...) is left alone when the plugin connects.
 
@@ -77,21 +89,7 @@ If the device was removed or its key expired in the Tailscale admin console, cli
 
 ### Syncing two FPPs over Tailscale
 
-Two houses running one show, with a neighbor's house in between? Instead of running a cable or a wireless link across the neighbor's yard, let FPP's MultiSync talk over Tailscale, through each house's own internet connection. FPP normally finds remotes and sends sync packets by multicast, which doesn't cross Tailscale, so the player has to be told where the remote is.
-
-1. Install this plugin on both FPPs and connect them to the same tailnet.
-2. On the **player**, open **Status/Control → MultiSync**:
-   - Add the remote's Tailscale IP (the 100.x address on its Tailscale VPN page) to **MultiSync Unicast Discovery IPs**.
-   - Turn on **Send MultiSync to ALL KNOWN remotes via Unicast**.
-3. Also on the player, make sure **Send MultiSync Packets** is on (**FPP Settings → Playback**).
-4. On the **remote**, set **FPP Player Mode** to **Remote**. Nothing else is needed: it listens for sync on every network interface, Tailscale included.
-
-After a minute or so the remote shows up in the player's MultiSync list.
-
-- **Timing:** sync packets travel over the internet, so the remote house runs slightly behind the player by however long a packet takes to get there. Between neighbors that's usually a few tens of milliseconds, a frame or two of a typical sequence, which is hard to spot. It's much longer if Tailscale has to relay the connection through its servers. To check, run `tailscale ping <remote's Tailscale IP>` on the player: a reply `via` an IP address is a direct connection, and `via DERP(...)` means it's relayed. The time it shows is the round trip, so the remote lags by about half of it.
-- **Copying files:** **Copy files to remotes** uses rsync, so the rsync service must be enabled on the remote. Large media files are slow over a home internet connection.
-
-These steps follow FPP 10.2's MultiSync settings, but haven't been tested end to end yet. Menu names can differ on older FPP versions.
+FPP's MultiSync normally uses multicast, which doesn't cross Tailscale. To sync a remote at another house, use FPP's own unicast settings on the player's **MultiSync** page, with the remote's Tailscale IP (the 100.x address on its Tailscale VPN page). See FPP's manual for MultiSync itself. Sync packets then travel over the internet, so the remote runs slightly behind the player.
 
 ## Configuration
 
@@ -108,7 +106,7 @@ hostname = "my-fpp-display"
 - **Plugin log:** `/home/fpp/media/logs/plugin-fpp-tailscale.log`. It's also shown at the bottom of the plugin page. FPP rotates it. Sign-in links are left out of it, because they work like a one-time password until used.
 - **Daemon log:** `sudo journalctl -u tailscaled -n 50` where systemd runs tailscaled (FPP on a Pi or BeagleBone). Where the plugin has to start tailscaled itself (no systemd), tailscaled's output goes to the plugin log instead.
 - **Page won't load:** `tail /home/fpp/media/logs/apache2-error.log`
-- **After an FPP OS upgrade:** the upgrade replaces the system, which removes Tailscale. If the FPP was signed in through the plugin, the plugin installs Tailscale again the next time FPP starts. With auto-connect on, it also reconnects; otherwise, click **Connect** on the plugin page. Either way, the FPP stays the same device in your Tailscale network, with no new sign-in (see "Where the sign-in is kept" below).
+- **After an FPP OS upgrade:** the upgrade replaces the system, which removes Tailscale. If the FPP was signed in through the plugin, the plugin installs Tailscale again the next time FPP starts. If the download fails (no internet yet, or a clock that isn't set yet), it keeps trying for about 20 minutes, then again at the next start. With auto-connect on, it also reconnects; otherwise, click **Connect** on the plugin page. Either way, the FPP stays the same device in your Tailscale network, with no new sign-in (see "Where the sign-in is kept" below).
 - **Several devices named fpp, fpp-1, fpp-2:** older versions of the plugin signed in as a new device after each FPP OS upgrade, and Tailscale numbers a new device whose name is already taken. Remove the old ones in the Tailscale admin console (they show as offline), then rename the current one there.
 
 ## Uninstallation
@@ -123,7 +121,7 @@ If you're connected to the FPP device through Tailscale, you'll lose that connec
 
 ### Where the sign-in is kept
 
-Tailscale keeps this device's identity and keys in `/var/lib/tailscale`. An FPP OS upgrade replaces that folder, and a Reinstall removes Tailscale, so the plugin keeps a copy in `/home/fpp/media/plugindata/fpp-tailscale/`, readable only by FPP's own user (`fpp`, mode 0600), as FPP's plugin guidelines ask for credentials. Tailscale's own copy is readable only by root, but FPP sets its whole media folder to the `fpp` user at every start, so nothing there can be root-only. It's updated each time the FPP connects, and puts the sign-in back after an OS upgrade or a Reinstall, so the FPP doesn't sign in again as a new device. The copy is tied to this FPP: if FPP's storage copy moves it to another player, it isn't used there. Uninstalling deletes it.
+Tailscale keeps this device's identity and keys in `/var/lib/tailscale`. An FPP OS upgrade replaces that folder, and a Reinstall removes Tailscale, so the plugin keeps a copy in `/home/fpp/media/plugindata/fpp-tailscale/`, readable only by FPP's own user (`fpp`, mode 0600), as FPP's plugin guidelines ask for credentials. Tailscale's own copy is readable only by root, but FPP sets its whole media folder to the `fpp` user at every start, so nothing there can be root-only. It's updated each time the FPP connects or starts, and when the plugin is updated while signed in, and puts the sign-in back after an OS upgrade or a Reinstall, so the FPP doesn't sign in again as a new device. The copy is tied to this FPP: if FPP's storage copy moves it to another player, it isn't used there. Uninstalling deletes it.
 
 ## Development
 
@@ -131,8 +129,9 @@ Tailscale keeps this device's identity and keys in `/var/lib/tailscale`. An FPP 
 fpp-tailscale/
 ├── scripts/
 │   ├── common.sh          # Shared helpers: config, logging, install/start tailscaled
-│   ├── ts-ctl.sh          # Privileged actions: up / down / reauth / auto-update (run via sudo)
+│   ├── ts-ctl.sh          # Privileged actions: up / down / reauth / auto-update / check-routes (run via sudo)
 │   ├── postStart.sh       # FPP boot hook (backgrounds its work)
+│   ├── postStop.sh        # FPP stop hook (stops the regular subnet-route check)
 │   ├── fpp_install.sh     # Install; FPP 10 re-runs it on every plugin update
 │   └── fpp_uninstall.sh   # Uninstall
 ├── apt/
@@ -144,11 +143,11 @@ fpp-tailscale/
 └── pluginInfo.json        # Plugin metadata and FPP version → branch mapping
 ```
 
-Compatibility rules (checked against FPP source at 7.0, 8.0, 9.5 and 10.2):
+Compatibility rules (checked against FPP source at 7.0, 8.0, 9.5, 10.2 and 10.4):
 
-- **PHP 7.4 syntax only.** FPP 7 runs PHP 7.4.
+- **PHP 7.4 syntax only.** FPP 7 runs PHP 7.4; FPP 10 runs 8.4.
 - **jQuery calls must work in both 3.7 and 4.0.** FPP 10 ships jQuery 4.
-- **Bootstrap 5.3 classes** plus FPP's `buttons` class.
+- **Bootstrap 5.3 color variables, not utility classes.** FPP's Bootstrap build is trimmed and varies by version (FPP 7 has no `d-none`, and `table` only exists from 10.3), so the page styles itself with rules scoped to `#tailscalePlugin`, plus FPP's `buttons` class.
 - **Scripts use LF line endings** and are committed executable: `git update-index --chmod=+x scripts/*.sh`.
 - **`postStart.sh` must return immediately.** It runs inside fppd's startup.
 

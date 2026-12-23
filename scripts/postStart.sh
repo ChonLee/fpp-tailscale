@@ -16,11 +16,14 @@
     # A Tailscale update can replace tailscaled's defaults file, dropping the
     # flag that turns off its log upload. Put it back, unless this is a
     # Tailscale from before the plugin that hasn't been connected through it.
-    if ts_installed && { [ ! -f "$PREINSTALLED_MARKER" ] || preinstalled_get connected >/dev/null; } \
+    if plugin_manages_ts \
         && disable_log_upload && [ -d /run/systemd/system ] && systemctl is-active --quiet tailscaled; then
         log "Restarting tailscaled to apply it..."
         systemctl restart tailscaled
     fi
+
+    # Stopped by postStop.sh. (Connecting starts it again.)
+    /bin/bash "$PLUGIN_DIR/scripts/ts-ctl.sh" watch-routes
 
     # Without auto-connect, leave Tailscale alone: if it was connected before,
     # its own service brings that back. But if the plugin turned on subnet
@@ -35,19 +38,37 @@
         if ! ts_installed && kept_state_ours; then
             log "Tailscale was removed, probably by an FPP OS upgrade. Installing it again with this player's sign-in; click Connect to reconnect."
             wait_network
-            ensure_installed && restore_kept_state
+            ensure_installed_at_boot && ! stopping && restore_kept_state
             exit 0
         fi
-        if cfg_true accept_routes && ts_installed \
-            && { [ ! -f "$PREINSTALLED_MARKER" ] || preinstalled_get connected >/dev/null; }; then
+        late=
+        if cfg_true accept_routes && plugin_manages_ts; then
             wait_ready 60
-            if [ "$(ts_pref WantRunning)" = true ] && [ "$(ts_pref RouteAll)" = true ]; then
-                for _ in $(seq 1 300); do
-                    [ "$(ts_backend_state)" = Running ] && break
-                    sleep 2
-                done
-                /bin/bash "$PLUGIN_DIR/scripts/ts-ctl.sh" check-routes
+            if [ "$(ts_pref WantRunning)" != false ]; then
+                if [ "$(ts_pref RouteAll)" != false ]; then
+                    # Often: a route that covers this FPP's own network cuts it off
+                    # from the moment Tailscale connects.
+                    wait_running 600 2 || late=1
+                    /bin/bash "$PLUGIN_DIR/scripts/ts-ctl.sh" check-routes
+                else
+                    # Turned off earlier, at a start when they couldn't be checked.
+                    late=1
+                fi
             fi
+        fi
+        # So the next FPP OS upgrade keeps this sign-in, however it was made.
+        # (With auto-connect, connecting does this.)
+        if plugin_manages_ts && wait_ready 60; then
+            for _ in $(seq 1 30); do
+                ts_logged_in && break
+                sleep 2
+            done
+            keep_ts_state_if_signed_in
+        fi
+        # Tailscale didn't connect in time (no internet after a power cut, say),
+        # so routes are off. For a day, check them again once it connects.
+        if [ -n "$late" ] && wait_running 86400; then
+            /bin/bash "$PLUGIN_DIR/scripts/ts-ctl.sh" apply-routes
         fi
         exit 0
     fi
@@ -57,7 +78,8 @@
     # `tailscale up` need the network.
     wait_network
 
-    ensure_installed || exit 1
+    ensure_installed_at_boot || exit 1
+    stopping && exit 1
     # Tailscale's sign-in from before an OS upgrade or a Reinstall.
     restore_kept_state
     /bin/bash "$PLUGIN_DIR/scripts/ts-ctl.sh" up

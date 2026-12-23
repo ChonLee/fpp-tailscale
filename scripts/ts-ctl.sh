@@ -13,6 +13,13 @@
 #   check-routes
 #           If Tailscale accepts subnet routes, turn that off when a route
 #           covers this FPP's own network, or when that can't be checked.
+#   apply-routes
+#           If the plugin's subnet-route setting is on, check the routes and
+#           have Tailscale accept them if that's safe. Tailscale must be
+#           connected.
+#   watch-routes
+#           If the plugin's subnet-route setting is on, start checking the
+#           routes regularly in the background.
 #
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -33,18 +40,43 @@ up_worker() {
         sleep 1
     done
     if ts_logged_in; then
-        # A bare `tailscale up` reconnects without changing any setting.
         log "Running: tailscale set --hostname=$host --accept-routes=false"
         timeout 15 tailscale set "--hostname=$host" --accept-routes=false || return
-        log "Running: tailscale up"
-        timeout --foreground 600 tailscale up 2>&1 | redact
-        [ "${PIPESTATUS[0]}" -eq 0 ] || return
+        # A bare `tailscale up` reconnects without changing any setting. Not
+        # needed when already connected, and with a self-hosted control server
+        # (--login-server) Tailscale refuses it then.
+        if [ "$(ts_backend_state)" != Running ]; then
+            log "Running: tailscale up"
+            timeout --foreground 600 tailscale up 2>&1 | redact
+            case ${PIPESTATUS[0]} in
+                0) ;;
+                124) wait_late_connect || return ;;
+                *) return ;;
+            esac
+        fi
     else
-        login_up "$host" || return
+        login_up "$host"
+        case $? in
+            0) ;;
+            # timeout(1)'s code for "timed out"
+            124) wait_late_connect || return ;;
+            *) return ;;
+        esac
     fi
     # So an FPP OS upgrade or a Reinstall keeps this sign-in.
     keep_ts_state || log "WARNING: couldn't keep a copy of Tailscale's sign-in"
     apply_routes
+}
+
+# `tailscale up` gave up waiting, but tailscaled still connects by itself: when
+# the internet is back (after a power cut, say), or when the sign-in link is
+# used. Watch for that for a day, so the sign-in is kept and subnet routes are
+# checked and applied then too. Disconnect, another Connect and uninstalling
+# all stop it (kill_pending_up).
+wait_late_connect() {
+    log "Not connected yet. Tailscale connects by itself once it can (or once the sign-in link on the plugin page is used)."
+    wait_running 86400 || return
+    log "Connected"
 }
 
 # login_up HOSTNAME - sign in. Without --reset, `tailscale up` refuses to run
@@ -130,8 +162,35 @@ check_routes() {
             log "WARNING: turning off subnet routes, because the plugin couldn't check they're safe: ${out:-lan-routes.php failed}"
             ;;
     esac
-    log "Running: tailscale set --accept-routes=false (click Connect to check again)"
+    log "Running: tailscale set --accept-routes=false (the plugin page can check again)"
     timeout 15 tailscale set --accept-routes=false >> "$LOG_FILE" 2>&1
+}
+
+# start_route_watch - while subnet routes are on, someone can share a network
+# that covers this FPP's own at any time, which cuts it off from its
+# controllers at once. Replaces one that's already running. FPP's start hook
+# starts it and its stop hook stops it; so do Connect and uninstalling.
+start_route_watch() {
+    stop_route_watch
+    cfg_true accept_routes && plugin_manages_ts && ! stopping || return 0
+    # Its output is discarded: log() reopens the log each time, so this doesn't
+    # hold on to a log that FPP has rotated.
+    setsid nice -n 10 /bin/bash "$SELF" _watch-routes > /dev/null 2>&1 < /dev/null 9>&- &
+    echo $! > "$WATCH_PIDFILE"
+}
+
+# Ends when the setting is turned off or the plugin is uninstalled. Only acts
+# on a route that does cover this FPP's network. A check that can't run isn't a
+# reason to turn routes off here: the FPP's cable or Wi-Fi may just be down, and
+# the next check is soon.
+watch_routes() {
+    while nap 30; do
+        cfg_true accept_routes || return 0
+        [ "$(ts_pref RouteAll)" = true ] || continue
+        php "$PLUGIN_DIR/lan-routes.php" > /dev/null 2>&1
+        # Checks again, with the action lock held, before turning them off.
+        [ $? -eq 1 ] && /bin/bash "$SELF" check-routes
+    done
 }
 
 start_up() {
@@ -144,6 +203,7 @@ start_up() {
     kill_pending_up
     setsid /bin/bash "$SELF" _up-worker >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
     echo $! > "$UP_PIDFILE"
+    start_route_watch
 }
 
 # One lifecycle action at a time. Two Connects at once (or auto-connect at boot
@@ -159,11 +219,14 @@ lock_actions() {
 }
 
 case "$1" in
-    up|down|reauth|autoupdate-on|autoupdate-off|check-routes)
+    up|down|reauth|autoupdate-on|autoupdate-off|check-routes|apply-routes)
         lock_actions
         # A Tailscale that was here before the plugin: note how it was, so
         # uninstalling can put it back.
         save_preinstalled
+        ;;
+    watch-routes)
+        lock_actions
         ;;
 esac
 
@@ -195,13 +258,31 @@ case "$1" in
     check-routes)
         check_routes
         ;;
+    apply-routes)
+        if [ "$(ts_backend_state)" != Running ]; then
+            echo "Tailscale isn't connected"
+            exit 1
+        fi
+        apply_routes
+        ;;
+    watch-routes)
+        start_route_watch
+        ;;
+    _watch-routes)
+        watch_routes
+        ;;
+    _install)
+        # Runs in its own systemd unit; see ensure_installed_at_boot.
+        ensure_installed_retry
+        exit
+        ;;
     _up-worker)
         up_worker
         # Only clear the pidfile if a newer `up` hasn't replaced it.
         [ "$(cat "$UP_PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$UP_PIDFILE"
         ;;
     *)
-        echo "usage: $0 up|down|reauth|autoupdate-on|autoupdate-off|check-routes" >&2
+        echo "usage: $0 up|down|reauth|autoupdate-on|autoupdate-off|check-routes|apply-routes|watch-routes" >&2
         exit 2
         ;;
 esac

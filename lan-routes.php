@@ -43,6 +43,21 @@ function tsIpBits($ip)
     return $long === false ? null : substr(sprintf('%032b', $long), -32);
 }
 
+// "192.168.1.0/24" in plain words: "addresses 192.168.1.0 to 192.168.1.255".
+function tsCidrRange($ip, $prefix)
+{
+    $bits = tsIpBits($ip);
+    if ($bits === null || $prefix >= 32) {
+        return "address $ip";
+    }
+    $ends = array();
+    foreach (array('0', '1') as $fill) {
+        $octets = str_split(str_pad(substr($bits, 0, $prefix), 32, $fill), 8);
+        $ends[] = implode('.', array_map('bindec', $octets));
+    }
+    return "addresses {$ends[0]} to {$ends[1]}";
+}
+
 function tsCidrOverlap($a, $aPrefix, $b, $bPrefix)
 {
     $prefix = min($aPrefix, $bPrefix);
@@ -73,7 +88,8 @@ function tsRouteConflicts($status, $nets = null)
             }
             foreach ($nets as $net) {
                 if (tsCidrOverlap($m[1], (int)$m[2], $net['addr'], $net['prefix'])) {
-                    $conflicts[] = "$name shares $route, which is this FPP's own network ({$net['iface']})";
+                    $conflicts[] = "$name is sharing " . tsCidrRange($m[1], (int)$m[2])
+                        . " ($route), but this FPP's own network uses them too ({$net['iface']}: {$net['addr']})";
                 }
             }
         }
