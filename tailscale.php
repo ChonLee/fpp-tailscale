@@ -106,7 +106,7 @@
         </div>
         <div class="ts-check">
             <label><input type="checkbox" class="form-check-input" id="ts-accept-routes"> Accept subnet routes</label>
-            <div class="ts-note">Lets this FPP reach devices on other networks that your Tailscale devices share, such as a controller at another house. Leave it off unless you need that. The plugin won't turn it on if another Tailscale device shares this FPP's own home network, because the FPP would lose its local connection. It checks when you turn this on, when the FPP connects, and when FPP starts. If a device starts sharing this FPP's network later, the FPP loses its local connection, including to its controllers, until you turn this off. This page warns you when that happens.</div>
+            <div class="ts-note">Lets this FPP reach devices on other networks that your Tailscale devices share, such as a controller at another house. Leave it off unless you need that. The plugin won't turn it on if another Tailscale device shares this FPP's own home network, because the FPP would lose its local connection. It checks when you turn this on, when the FPP connects, when FPP starts, and every 30 seconds while subnet routes are on. If a device starts sharing this FPP's network later, the FPP can lose its local connection, including to its controllers, for up to about half a minute, until the plugin turns subnet routes off. They stay off until you click <strong>Check subnet routes again</strong>, or the next time the FPP connects and it's safe. This page tells you when they're off.</div>
         </div>
         <div class="ts-check">
             <label><input type="checkbox" class="form-check-input" id="ts-auto-update"> Keep Tailscale up to date automatically</label>
