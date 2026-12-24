@@ -45,6 +45,7 @@ id fpp >/dev/null 2>&1 && chown fpp:fpp "$CONFIG_FILE"
 rm -f "$STOP_FILE"
 
 migrate_apt_source
+stop_old_userspace
 ensure_installed || exit 1
 
 # After a Reinstall (FPP 10.4+), or an FPP OS upgrade followed by Reinstall All

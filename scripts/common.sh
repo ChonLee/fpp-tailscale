@@ -38,6 +38,8 @@ INSTALL_LOCK="/run/fpp-tailscale-install.lock"
 # There while uninstalling (and until the next install or boot): background
 # work stops instead of installing or starting Tailscale again.
 STOP_FILE="/run/fpp-tailscale-stop"
+# Why Tailscale couldn't start, for the plugin page. Gone once it runs.
+START_ERROR="/run/fpp-tailscale-start-error"
 # The boot hook's install runs in this transient systemd unit.
 INSTALL_UNIT="fpp-tailscale-install"
 # Wait for another package install to finish, as FPP does.
@@ -484,37 +486,75 @@ wait_ready() {
     return 1
 }
 
+# Succeeds if the running tailscaled uses userspace networking. It then passes
+# connections from the tailnet on to 127.0.0.1, so FPP takes every visitor for
+# a local one and doesn't ask for its UI password. The plugin never connects
+# that way. (Tailscale before 1.40 may not report TUN, hence the second check.)
+ts_userspace() {
+    timeout 5 tailscale status --json 2>/dev/null | grep -q '^[[:space:]]*"TUN": false' \
+        || pgrep -ax tailscaled | grep -q 'userspace-networking'
+}
+
+# Older versions of the plugin fell back to userspace networking where there's
+# no /dev/net/tun. Stop a tailscaled they started that way (the pattern is
+# their command line; one that the user set up is left alone).
+stop_old_userspace() {
+    local cmd="^tailscaled $NO_LOGS_FLAG --tun=userspace-networking "
+    pgrep -f -- "$cmd" >/dev/null || return 0
+    log "Stopping tailscaled: an older version of the plugin started it with userspace networking, where FPP's UI password doesn't apply to visitors from the tailnet"
+    $SUDO pkill -f -- "$cmd"
+    for _ in $(seq 1 10); do
+        pgrep -f -- "$cmd" >/dev/null || return 0
+        sleep 1
+    done
+    $SUDO pkill -KILL -f -- "$cmd"
+}
+
+# start_failed REASON - log why Tailscale can't be used, and keep it for the
+# plugin page.
+start_failed() {
+    log "ERROR: $*"
+    echo "$*" > "$START_ERROR"
+    chmod 644 "$START_ERROR"
+    return 1
+}
+
+# Why tailscaled didn't start, as far as the plugin can tell.
+start_failure_reason() {
+    local why="Tailscale couldn't start"
+    [ -e /dev/net/tun ] || why="$why, because this system has no /dev/net/tun device"
+    if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+        echo "$why. In Docker, FPP's container has to be started with: --device /dev/net/tun --cap-add NET_ADMIN"
+    else
+        echo "$why. The plugin log has the details."
+    fi
+}
+
 start_tailscaled_manually() {
     if pgrep -x tailscaled >/dev/null && wait_ready 10; then
         return 0
     fi
     $SUDO mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCKET")"
-    local mode pid
-    local -a extra
-    for mode in tun userspace; do
-        extra=()
-        [ "$mode" = userspace ] && extra=(--tun=userspace-networking)
-        log "Starting tailscaled manually ($mode networking)..."
-        # exec, so the filter is the only process left and holds nothing but
-        # the log: a subshell would keep the caller's pipe (the web UI's exec)
-        # open for as long as tailscaled runs.
-        $SUDO setsid nohup tailscaled "$NO_LOGS_FLAG" "${extra[@]}" \
-            --state="$TS_STATE_DIR/tailscaled.state" \
-            --socket="$TS_SOCKET" > >(exec sed -u "$REDACT_SED" >> "$LOG_FILE" 2>&1 9>&-) 2>&1 < /dev/null 9>&- &
-        pid=$!
-        for _ in $(seq 1 10); do
-            if ts_ready; then
-                log "tailscaled running ($mode networking)"
-                return 0
-            fi
-            # Stop waiting if it already exited (e.g. no /dev/net/tun).
-            kill -0 "$pid" 2>/dev/null || break
-            sleep 1
-        done
-        $SUDO pkill -x tailscaled 2>/dev/null
+    local pid
+    log "Starting tailscaled manually..."
+    # exec, so the filter is the only process left and holds nothing but
+    # the log: a subshell would keep the caller's pipe (the web UI's exec)
+    # open for as long as tailscaled runs.
+    $SUDO setsid nohup tailscaled "$NO_LOGS_FLAG" \
+        --state="$TS_STATE_DIR/tailscaled.state" \
+        --socket="$TS_SOCKET" > >(exec sed -u "$REDACT_SED" >> "$LOG_FILE" 2>&1 9>&-) 2>&1 < /dev/null 9>&- &
+    pid=$!
+    for _ in $(seq 1 10); do
+        if ts_ready; then
+            log "tailscaled running"
+            return 0
+        fi
+        # Stop waiting if it already exited (e.g. no /dev/net/tun).
+        kill -0 "$pid" 2>/dev/null || break
         sleep 1
     done
-    log "ERROR: could not start tailscaled"
+    # No falling back to --tun=userspace-networking: see ts_userspace.
+    $SUDO pkill -x tailscaled 2>/dev/null
     return 1
 }
 
@@ -532,9 +572,39 @@ disable_log_upload() {
     return 0
 }
 
-# Make sure tailscaled is running with the plugin's flags. Leaves a daemon that
-# is already up and configured alone.
+# Make sure tailscaled is running with the plugin's flags, and not in userspace
+# networking. Leaves a daemon that is already up and configured alone.
 ensure_tailscaled() {
+    local was_enabled=''
+    stop_old_userspace
+    # Set up that way outside the plugin, and running: leave it as it is.
+    if ts_userspace; then
+        refuse_userspace
+        return 1
+    fi
+    systemctl is-enabled --quiet tailscaled 2>/dev/null && was_enabled=1
+    if ! start_tailscaled; then
+        start_failed "$(start_failure_reason)"
+        return 1
+    fi
+    if ts_userspace; then
+        # The same, but it wasn't running: don't leave it running, because it
+        # connects by itself if it's signed in.
+        if [ -d /run/systemd/system ]; then
+            $SUDO systemctl stop tailscaled
+            [ -n "$was_enabled" ] || $SUDO systemctl disable tailscaled >> "$LOG_FILE" 2>&1
+        fi
+        refuse_userspace
+        return 1
+    fi
+    rm -f "$START_ERROR"
+}
+
+refuse_userspace() {
+    start_failed "Not connecting: Tailscale is set to userspace networking on this system, where FPP's UI password doesn't apply to visitors from your tailnet. Remove --tun=userspace-networking from tailscaled's options (usually in $TS_DEFAULTS), restart tailscaled, then click Connect."
+}
+
+start_tailscaled() {
     if [ -d /run/systemd/system ] && disable_log_upload && systemctl is-active --quiet tailscaled; then
         log "Restarting tailscaled to apply it..."
         $SUDO systemctl restart tailscaled

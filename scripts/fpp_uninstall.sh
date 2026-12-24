@@ -41,6 +41,7 @@ remove_added_packages() {
 log "=== Uninstalling Tailscale plugin ==="
 
 stop_background_work
+rm -f "$START_ERROR"
 
 # The Tailscale that was here before the plugin is gone (an FPP OS upgrade
 # replaces the system): there's nothing of it to put back.

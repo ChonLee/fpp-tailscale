@@ -82,6 +82,7 @@
             </tbody>
         </table>
         <div id="ts-access-note" class="ts-note ts-gap" style="display: none">Every device on this tailnet, and anyone you share this player with, can open FPP's web pages without logging in, the same as someone on your show network. To limit that, use Tailscale's access controls, or turn on a UI password in FPP Settings &rarr; UI.</div>
+        <div id="ts-userspace-warning" class="ts-status ts-error" role="alert" style="display: none"><strong>FPP's UI password doesn't protect this FPP from your tailnet</strong><div class="ts-note">Tailscale was set to userspace networking on this system, outside the plugin. FPP then takes every visitor from your tailnet for a local one, so they get in without the password. The plugin won't connect this way. Remove --tun=userspace-networking from tailscaled's options (usually in /etc/default/tailscaled) and restart tailscaled.</div></div>
         <div id="ts-route-warning" class="ts-status ts-error" role="alert" style="display: none"></div>
 
         <div id="ts-auth" class="ts-gap" style="display: none">
@@ -178,11 +179,13 @@
         var text = view.text || '';
         if (hasAuthUrl) {
             text = 'Open this link and sign in. This page updates by itself when you are done.';
+        } else if (status.state === 'daemon_down' && status.start_error) {
+            text = status.start_error;
         } else if (status.state === 'daemon_down' && status.message) {
             text += ' (' + status.message + ')';
         }
 
-        var $status = $('#ts-status').attr('class', 'ts-status ' + view.cls).empty();
+        var $status = $('#ts-status').attr('class', 'ts-status ' + (status.start_error ? 'ts-error' : view.cls)).empty();
         $status.append($('<strong>').text(view.title));
         if (text) {
             $status.append($('<div class="ts-note">').text(text));
@@ -197,7 +200,8 @@
             $('#ts-tailnet').text(status.tailnet || '-');
             $('#ts-account').text(status.account || '-');
         }
-        $('#ts-access-note').toggle(connected);
+        $('#ts-access-note').toggle(connected && !status.userspace);
+        $('#ts-userspace-warning').toggle(!!status.userspace);
 
         var conflicts = (connected && status.route_conflicts) || [];
         // The setting is on, but Tailscale isn't accepting routes.
@@ -245,6 +249,9 @@
         // With a login link showing, Connect would start a new login and make the
         // link stale, so offer re-auth instead.
         var buttons = hasAuthUrl ? ['reauth'] : view.buttons;
+        if (status.userspace) {
+            buttons = connected ? ['disconnect'] : [];
+        }
         ['connect', 'disconnect', 'reauth'].forEach(function (name) {
             $('#ts-' + name).toggle(buttons.indexOf(name) !== -1);
         });
@@ -282,6 +289,10 @@
                 message = errorText(xhr);
                 if (xhr.responseJSON && xhr.responseJSON.status) {
                     render(xhr.responseJSON.status);
+                    // Already shown as the status.
+                    if (xhr.responseJSON.status.start_error) {
+                        message = '';
+                    }
                 }
             })
             .always(function () {

@@ -196,7 +196,10 @@ watch_routes() {
 start_up() {
     # Tailscale's sign-in from before an OS upgrade or a Reinstall.
     restore_kept_state
-    ensure_tailscaled || exit 1
+    if ! ensure_tailscaled; then
+        cat "$START_ERROR"
+        exit 1
+    fi
     # Tailscale's own settings, if they couldn't be saved before it ran.
     save_preinstalled
     preinstalled_save connected 1
@@ -240,6 +243,12 @@ case "$1" in
         timeout 15 tailscale down >> "$LOG_FILE" 2>&1
         ;;
     reauth)
+        # Don't log out if it couldn't connect again.
+        if ts_userspace; then
+            refuse_userspace
+            cat "$START_ERROR"
+            exit 1
+        fi
         kill_pending_up
         log "Running: tailscale logout"
         timeout 15 tailscale logout >> "$LOG_FILE" 2>&1

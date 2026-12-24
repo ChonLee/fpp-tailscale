@@ -53,6 +53,12 @@ Once you've clicked Connect, Tailscale's service (`tailscaled`) starts at every 
 
 Every device on your tailnet, and anyone you share this device with, can open FPP's full web interface without logging in, the same as someone on your show network. To limit that, use [Tailscale's access controls](https://tailscale.com/kb/1018/acls), or turn on a UI password in **FPP Settings → UI**.
 
+FPP doesn't ask for that password when a connection comes from the player itself. If you set up `tailscale serve` or `tailscale funnel` for FPP yourself, its visitors look that way too and get in without the password. The plugin uses neither.
+
+### FPP in Docker
+
+Tailscale needs a real network interface, so start FPP's container with `--device /dev/net/tun --cap-add NET_ADMIN` (in a compose file: `devices: [/dev/net/tun]` and `cap_add: [NET_ADMIN]`). Without them the plugin doesn't connect, and its page says why. Tailscale's other mode, userspace networking, would work without them, but FPP's UI password wouldn't apply to visitors from your tailnet there, so the plugin doesn't use it.
+
 ### DNS
 
 While connected, this FPP uses your tailnet's DNS settings (Tailscale's default). With MagicDNS, that's what makes names like `my-fpp.example.ts.net` work. If your tailnet sets its own DNS servers and overrides local DNS, all of this FPP's lookups go to those servers. To keep the FPP on its own DNS, run `sudo tailscale set --accept-dns=false`; the plugin leaves that setting alone.

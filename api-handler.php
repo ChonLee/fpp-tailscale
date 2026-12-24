@@ -13,6 +13,8 @@ define('TS_CONFIG_FILE', rtrim(isset($settings['configDirectory']) ? $settings['
     . '/plugin.fpp-tailscale');
 define('TS_LOG_FILE', rtrim(isset($settings['logDirectory']) ? $settings['logDirectory'] : '/home/fpp/media/logs', '/')
     . '/plugin-fpp-tailscale.log');
+// Why Tailscale couldn't start, written by scripts/common.sh (start_failed).
+define('TS_START_ERROR', '/run/fpp-tailscale-start-error');
 define('TS_CTL', __DIR__ . '/scripts/ts-ctl.sh');
 // Serializes saveConfig's read-modify-write, so two quick changes can't undo
 // each other. In the plugin's data directory (FPP's plugindata/).
@@ -155,9 +157,19 @@ function tsStatus()
 
     $json = tsStatusJson($bin, $error);
     if ($json === null) {
-        return array('state' => 'daemon_down', 'message' => $error);
+        $why = is_readable(TS_START_ERROR) ? trim((string)@file_get_contents(TS_START_ERROR)) : '';
+        return array('state' => 'daemon_down', 'message' => $error, 'start_error' => $why);
     }
+    $status = tsStatusFromJson($json);
+    // Userspace networking passes tailnet visitors on to 127.0.0.1, so FPP
+    // doesn't ask them for its UI password. The plugin won't connect that way,
+    // but a Tailscale set up outside the plugin may already be.
+    $status['userspace'] = isset($json['TUN']) && $json['TUN'] === false;
+    return $status;
+}
 
+function tsStatusFromJson($json)
+{
     $self = (isset($json['Self']) && is_array($json['Self'])) ? $json['Self'] : array();
     $backend = $json['BackendState'];
 

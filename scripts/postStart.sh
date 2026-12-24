@@ -12,6 +12,8 @@
     # can mean reading FPP's rotated logs.
     redact_old_logs
     migrate_apt_source
+    rm -f "$START_ERROR"
+    stop_old_userspace
 
     # A Tailscale update can replace tailscaled's defaults file, dropping the
     # flag that turns off its log upload. Put it back, unless this is a
